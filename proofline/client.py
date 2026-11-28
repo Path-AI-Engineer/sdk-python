@@ -189,9 +189,25 @@ def _pagination_limit(resource: str = "Review") -> ProoflineError:
     )
 
 
-def _export_page_limit(max_pages: int) -> None:
+def _export_options(max_pages: int, expected_version: int | None) -> None:
     if isinstance(max_pages, bool) or not isinstance(max_pages, int) or not 1 <= max_pages <= 1_000:
         raise ValueError("Export pagination requires max_pages 1..1000.")
+    if expected_version is not None and (
+        isinstance(expected_version, bool)
+        or not isinstance(expected_version, int)
+        or expected_version < 1
+    ):
+        raise ValueError("Export expected_version must be a positive integer.")
+
+
+def _export_version(page: ExportPage, expected_version: int | None) -> int:
+    if expected_version is not None and page.version != expected_version:
+        raise ProoflineError(
+            0,
+            "urn:proofline:sdk:invalid-pagination",
+            f"Expected export dataset version {expected_version}, received {page.version}.",
+        )
+    return page.version
 
 
 def _export_next_cursor(page: ExportPage, seen: set[str]) -> str | None:
@@ -316,9 +332,10 @@ class ProoflineClient(Operations):
         cursor: str | None = None,
         group_by: str | None = None,
         max_pages: int = 100,
+        expected_version: int | None = None,
     ) -> Iterator[ExportPage]:
-        """Stream export pages, refusing cursor cycles and incomplete bounded traversals."""
-        _export_page_limit(max_pages)
+        """Stream pages of one dataset version within bounded pagination."""
+        _export_options(max_pages, expected_version)
         seen = {cursor} if cursor is not None else set()
         for _ in range(max_pages):
             page = self.export_reviews(
@@ -330,6 +347,7 @@ class ProoflineClient(Operations):
                 cursor=cursor,
                 group_by=group_by,
             )
+            expected_version = _export_version(page, expected_version)
             cursor = _export_next_cursor(page, seen)
             yield page
             if cursor is None:
@@ -686,9 +704,10 @@ class AsyncProoflineClient(AsyncOperations):
         cursor: str | None = None,
         group_by: str | None = None,
         max_pages: int = 100,
+        expected_version: int | None = None,
     ) -> AsyncIterator[ExportPage]:
-        """Stream export pages, refusing cursor cycles and incomplete bounded traversals."""
-        _export_page_limit(max_pages)
+        """Stream pages of one dataset version within bounded pagination."""
+        _export_options(max_pages, expected_version)
         seen = {cursor} if cursor is not None else set()
         for _ in range(max_pages):
             page = await self.export_reviews(
@@ -700,6 +719,7 @@ class AsyncProoflineClient(AsyncOperations):
                 cursor=cursor,
                 group_by=group_by,
             )
+            expected_version = _export_version(page, expected_version)
             cursor = _export_next_cursor(page, seen)
             yield page
             if cursor is None:
