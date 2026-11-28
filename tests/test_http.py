@@ -1922,6 +1922,111 @@ async def test_export_iterator_preserves_filters_and_streams_empty_pages(
 
 
 @MODES
+@pytest.mark.parametrize("format", ["csv", "ndjson"])
+@pytest.mark.parametrize("following_page", ["same-version", "changed-version", "changed-empty"])
+async def test_export_iterator_requires_one_dataset_version(
+    mode: str, format: str, following_page: str
+) -> None:
+    def respond(request: Request, index: int) -> Reply:
+        assert index < 2
+        expected_query = {} if index == 0 else {"cursor": ["page-two"]}
+        query = parse_qs(urlsplit(request.path).query)
+        query.pop("from")
+        query.pop("to")
+        assert query.pop("format") == [format]
+        assert query == expected_query
+
+        version = 2 if index == 1 and following_page != "same-version" else 1
+        empty = index == 1 and following_page == "changed-empty"
+        headers = {
+            "Content-Type": "text/csv" if format == "csv" else "application/x-ndjson",
+            "X-Proofline-Export-Version": str(version),
+            "X-Proofline-Export-Settled-Until": "2026-10-25T00:00:00Z",
+        }
+        if index == 0:
+            headers["X-Proofline-Export-Next-Cursor"] = "page-two"
+        if format == "csv":
+            body = "dataset_version,claim\r\n" + ("" if empty else f"{version},sample\r\n")
+        else:
+            body = "" if empty else f'{{"dataset_version":{version},"claim":"sample"}}\n'
+        return Reply(body=body.encode(), headers=headers)
+
+    with Server(respond) as server:
+        async with session(mode, server.url) as client:
+            iterator = client.iter_export_pages(
+                ORG,
+                "findings",
+                from_time="2026-10-01T00:00:00Z",
+                to_time="2026-10-25T00:00:00Z",
+                format=format,
+            )
+            assert (await next_export(iterator)).version == 1
+            if following_page == "same-version":
+                page = await next_export(iterator)
+                assert page.version == 1
+                assert page.next_cursor is None
+            else:
+                with pytest.raises(ProoflineError) as raised:
+                    await next_export(iterator)
+                assert raised.value.type == "urn:proofline:sdk:invalid-pagination"
+        assert len(server.requests) == 2
+
+
+@MODES
+@pytest.mark.parametrize("expected_version", [1, 2])
+async def test_export_resume_checks_saved_dataset_version(mode: str, expected_version: int) -> None:
+    def respond(request: Request, index: int) -> Reply:
+        assert parse_qs(urlsplit(request.path).query)["cursor"] == ["saved-cursor"]
+        return Reply(
+            body=b'{"dataset_version":2,"claim":"sample"}\n',
+            headers={
+                "Content-Type": "application/x-ndjson",
+                "X-Proofline-Export-Version": "2",
+                "X-Proofline-Export-Settled-Until": "2026-10-25T00:00:00Z",
+            },
+        )
+
+    with Server(respond) as server:
+        async with session(mode, server.url) as client:
+            iterator = client.iter_export_pages(
+                ORG,
+                "findings",
+                from_time="2026-10-01T00:00:00Z",
+                to_time="2026-10-25T00:00:00Z",
+                cursor="saved-cursor",
+                expected_version=expected_version,
+            )
+            if expected_version == 2:
+                page = await next_export(iterator)
+                assert page.version == 2
+                assert page.next_cursor is None
+            else:
+                with pytest.raises(ProoflineError) as raised:
+                    await next_export(iterator)
+                assert raised.value.type == "urn:proofline:sdk:invalid-pagination"
+        assert len(server.requests) == 1
+
+
+@MODES
+@pytest.mark.parametrize("version", [True, 0, -1, 1.5, "2"])
+async def test_export_iterator_validates_expected_version_before_requests(
+    mode: str, version: Any
+) -> None:
+    with Server(lambda request, index: Reply(body={})) as server:
+        async with session(mode, server.url) as client:
+            iterator = client.iter_export_pages(
+                ORG,
+                "findings",
+                from_time="2026-10-01T00:00:00Z",
+                to_time="2026-10-25T00:00:00Z",
+                expected_version=version,
+            )
+            with pytest.raises(ValueError, match="expected_version"):
+                await next_export(iterator)
+        assert not server.requests
+
+
+@MODES
 @pytest.mark.parametrize("failure", ["empty", "repeat", "resume", "cycle", "bound", "refused"])
 async def test_export_iterator_refuses_invalid_continuations_and_bounds(
     mode: str, failure: str
